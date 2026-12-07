@@ -1,0 +1,349 @@
+import json
+
+import pytest
+
+from tests.helpers import answer, correct, delta, server, sse
+from toolcall_probe.cli import KEY_VARIABLE, main
+from toolcall_probe.client import VERSION, Reply
+from toolcall_probe.scenarios import SCENARIOS
+
+KEY = "probe-test-key-0123456789"  # not a real credential format
+LOCAL = "http://localhost:11434/v1"
+NAMES = [scenario.name for scenario in SCENARIOS]
+
+
+def text_only(payload):
+    return answer("Sure! \x1b]0;pwned\x07Here you go.")
+
+
+def probe(*args, respond=correct, requests=None):
+    return main([*args], transport=server(respond, requests))
+
+
+def test_all_pass(capsys):
+    requests = []
+    assert probe(LOCAL, "--model", "qwen3:8b", requests=requests) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out[0] == "qwen3:8b at http://localhost:11434/v1/chat/completions, 3 runs per scenario"
+    assert out[1:-1] == [f"{name:<15}  3/3  pass" for name in NAMES]
+    assert out[-1] == "10 of 10 scenarios passed every run"
+    assert len(requests) == 30
+    assert all(json.loads(r.data)["model"] == "qwen3:8b" and t == 120 for r, t in requests)
+
+
+def test_failures_exit_one_with_the_first_reason(capsys):
+    assert probe(LOCAL, "--model", "m", "--repeat", "1", respond=text_only) == 1
+    out = capsys.readouterr().out
+    assert out.startswith("m at http://localhost:11434/v1/chat/completions, 1 run per scenario\n")
+    assert "single-call      0/1  fail   no tool call; answered with text: " in out
+    assert "choice-none      1/1  pass\n" in out and "no-call-needed   1/1  pass\n" in out
+    assert "2 of 10 scenarios passed every run" in out
+    assert "\x1b" not in out and "\x07" not in out
+
+
+def test_some_runs_failing_is_flaky(capsys):
+    count = iter(range(100))
+
+    def sometimes(payload):
+        return correct(payload) if next(count) % 3 else answer("I forgot the tool.")
+
+    assert probe(LOCAL, "--model", "m", respond=sometimes) == 1
+    assert (
+        "single-call      2/3  flaky  no tool call; answered with text: " in capsys.readouterr().out
+    )
+
+
+def test_json_output(capsys):
+    assert (
+        probe(f"{LOCAL}?tenant=t1", "--model", "m", "--repeat", "2", "--json", respond=text_only)
+        == 1
+    )
+    report = json.loads(capsys.readouterr().out)
+    assert report["url"] == "http://localhost:11434/v1/chat/completions?…"
+    assert [r["scenario"] for r in report["results"]] == NAMES
+    first = report["results"][0]
+    assert first["model"] == "m" and first["runs"] == 2 and first["passed"] == 0
+    assert len(first["failures"]) == 2 and first["failures"][0].startswith("no tool call")
+    assert "\x1b" not in first["failures"][0]
+    assert report["results"][3] == {
+        "model": "m", "scenario": "choice-none", "runs": 2, "passed": 2, "failures": []
+    }  # fmt: skip
+
+
+def test_json_output_when_everything_passes(capsys):
+    assert probe(LOCAL, "--model", "m", "--repeat", "1", "--json") == 0
+    assert all(r["passed"] == 1 for r in json.loads(capsys.readouterr().out)["results"])
+
+
+@pytest.mark.parametrize(("seconds", "expected"), [("4.5", 4.5), ("86400", 86400)])
+def test_options_reach_the_requests(seconds, expected):
+    requests = []
+    assert (
+        probe(LOCAL, "--model", "m", "--repeat", "2", "--timeout", seconds, requests=requests) == 0
+    )
+    assert len(requests) == 20 and {timeout for _, timeout in requests} == {expected}
+
+
+# API keys
+
+
+def sent_key(requests):
+    return {request.get_header("Authorization") for request, _ in requests}
+
+
+def test_no_key_by_default():
+    requests = []
+    assert probe(LOCAL, "--model", "m", "--repeat", "1", requests=requests) == 0
+    assert sent_key(requests) == {None}
+
+
+def test_the_key_comes_from_the_default_variable(monkeypatch):
+    monkeypatch.setenv(KEY_VARIABLE, f"  {KEY}\n")
+    requests = []
+    assert (
+        probe("https://api.example.com/v1", "--model", "m", "--repeat", "1", requests=requests) == 0
+    )
+    assert sent_key(requests) == {f"Bearer {KEY}"}
+
+
+def test_api_key_env_picks_another_variable(monkeypatch):
+    monkeypatch.setenv(KEY_VARIABLE, "not-this-one")
+    monkeypatch.setenv("OTHER_KEY", KEY)
+    requests = []
+    args = (
+        "https://api.example.com/v1",
+        "--model",
+        "m",
+        "--repeat",
+        "1",
+        "--api-key-env",
+        "OTHER_KEY",
+    )
+    assert probe(*args, requests=requests) == 0
+    assert sent_key(requests) == {f"Bearer {KEY}"}
+
+
+def test_a_named_variable_that_is_not_set_is_an_error(capsys):
+    requests = []
+    with pytest.raises(SystemExit) as exc:
+        probe(LOCAL, "--model", "m", "--api-key-env", "OTHER_KEY", requests=requests)
+    assert exc.value.code == 2 and requests == []
+    assert "OTHER_KEY is not set" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["http://api.example.com/v1", "http://192.168.1.20:8000/v1", "http://localhost.example.com/v1"],
+)
+def test_the_key_is_never_sent_over_plain_http_to_another_host(url, monkeypatch, capsys):
+    monkeypatch.setenv(KEY_VARIABLE, KEY)
+    requests = []
+    with pytest.raises(SystemExit) as exc:
+        probe(url, "--model", "m", requests=requests)
+    assert exc.value.code == 2 and requests == []
+    err = capsys.readouterr().err
+    assert f"refusing to send the API key in {KEY_VARIABLE} over plain http" in err
+    assert KEY not in err
+
+
+def test_allow_http_key_sends_it_anyway(monkeypatch):
+    monkeypatch.setenv(KEY_VARIABLE, KEY)
+    requests = []
+    args = ("http://192.168.1.20:8000/v1", "--model", "m", "--repeat", "1", "--allow-http-key")
+    assert probe(*args, requests=requests) == 0
+    assert sent_key(requests) == {f"Bearer {KEY}"}
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://localhost:8080/v1",
+        "http://127.0.0.1:1234/v1",
+        "http://[::1]:8000/v1",
+        "http://0.0.0.0:8000/v1",
+    ],
+)
+def test_plain_http_to_this_machine_is_fine(url, monkeypatch):
+    monkeypatch.setenv(KEY_VARIABLE, KEY)
+    requests = []
+    assert probe(url, "--model", "m", "--repeat", "1", requests=requests) == 0
+    assert sent_key(requests) == {f"Bearer {KEY}"}
+
+
+@pytest.mark.parametrize("bad", [f"{KEY}\r\nX-Injected: 1", f"{KEY}\tx", f"{KEY}é"])
+def test_a_key_that_cannot_go_in_a_header_is_refused_without_printing_it(bad, monkeypatch, capsys):
+    monkeypatch.setenv(KEY_VARIABLE, bad)
+    with pytest.raises(SystemExit) as exc:
+        probe(LOCAL, "--model", "m")
+    err = capsys.readouterr().err
+    assert exc.value.code == 2 and "cannot be sent in a header" in err and KEY not in err
+
+
+def test_the_key_never_appears_in_the_output(monkeypatch, capsys):
+    monkeypatch.setenv(KEY_VARIABLE, KEY)
+
+    def echo(payload):
+        return answer(f"Your key is {KEY}") if "2 + 2" not in str(payload) else answer("4")
+
+    for extra in ([], ["--json"]):
+        assert probe(LOCAL, "--model", "m", "--repeat", "1", *extra, respond=echo) == 1
+        out, err = capsys.readouterr()
+        assert KEY not in out + err and "Your key is ***" in out
+
+
+# Stopping early
+
+
+@pytest.mark.parametrize(
+    ("reply", "message"),
+    [
+        (Reply(404, b'{"error": {"message": "model \\"m\\" not found"}}'), '(check the URL and model name): "model \\"m\\" not found"'),
+        (Reply(401, b'{"error": {"message": "Invalid key"}}'), "HTTP 401"),
+        (Reply(301, b"", "https://other.example/v1/chat/completions"), "pass the final URL instead: https://other.example/"),
+    ],
+)  # fmt: skip
+def test_wrong_url_key_or_model_exits_two(reply, message, capsys):
+    assert probe(LOCAL, "--model", "m", respond=lambda payload: reply) == 2
+    out, err = capsys.readouterr()
+    assert err.startswith("toolcall-probe: single-call: ") and message in err
+    assert "scenarios passed" not in out
+
+
+def test_unreachable_server_exits_two_and_names_the_scenario(capsys):
+    from urllib.error import URLError
+
+    calls = iter(range(100))
+
+    def transport(request, timeout):
+        if next(calls) >= 4:
+            raise URLError(ConnectionRefusedError(61, "Connection refused"))
+        return server()(request, timeout)
+
+    assert main([LOCAL, "--model", "m", "--repeat", "2"], transport=transport) == 2
+    out, err = capsys.readouterr()
+    assert "choice-required  2/2  pass" in out
+    assert err == (
+        "toolcall-probe: choice-named: cannot connect to "
+        "http://localhost:11434/v1/chat/completions: [Errno 61] Connection refused\n"
+    )
+
+
+def test_interrupt_exits_130():
+    def transport(request, timeout):
+        raise KeyboardInterrupt
+
+    assert main([LOCAL, "--model", "m"], transport=transport) == 130
+
+
+# Usage
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        [LOCAL],
+        ["--model", "m"],
+        ["file:///etc/passwd", "--model", "m"],
+        ["http://user:pw@example.com/v1", "--model", "m"],
+        [LOCAL, "--model", "m", "--repeat", "0"],
+        [LOCAL, "--model", "m", "--repeat", "-1"],
+        [LOCAL, "--model", "m", "--timeout", "0"],
+        [LOCAL, "--model", "m", "--timeout", "nan"],
+        [LOCAL, "--model", "m", "--timeout", "inf"],
+        [LOCAL, "--model", "m", "--timeout", "1e308"],
+    ],
+)
+def test_usage_errors_exit_two_before_any_request(args, capsys):
+    requests = []
+    with pytest.raises(SystemExit) as exc:
+        probe(*args, requests=requests)
+    assert exc.value.code == 2 and requests == []
+    assert "pw@" not in capsys.readouterr().err
+
+
+def test_version(capsys):
+    with pytest.raises(SystemExit) as exc:
+        main(["--version"])
+    assert exc.value.code == 0 and capsys.readouterr().out.strip() == VERSION
+
+
+CONTROLS = "\x9b\u202e\x85"  # json.dumps leaves these alone, unlike ESC
+HOSTILE = "\x9b2J\u202egnp.exe\x85"
+
+
+@pytest.mark.parametrize("extra", [[], ["--json"]])
+def test_c1_controls_and_bidi_overrides_from_the_server_are_replaced(extra, capsys):
+    assert (
+        probe(LOCAL, "--model", "m", "--repeat", "1", *extra, respond=lambda p: answer(HOSTILE))
+        == 1
+    )
+    out = capsys.readouterr().out
+    assert "?2J?gnp.exe?" in out and not any(char in out for char in CONTROLS)
+
+
+def test_controls_in_a_fatal_error_are_replaced(capsys):
+    message = json.dumps({"error": {"message": HOSTILE}}).encode()
+    assert probe(LOCAL, "--model", "m", respond=lambda p: Reply(404, message)) == 2
+    err = capsys.readouterr().err
+    assert '"?2J?gnp.exe?"' in err and not any(char in err for char in CONTROLS)
+
+
+def echoes(key):
+    """Servers that send the key back: as written, JSON-escaped, split across streamed text,
+    and in an error."""
+    escaped = key.replace("/", "\\/")
+    half = len(key) // 2
+
+    def respond(payload):
+        text = str(payload)
+        if payload.get("stream"):
+            return Reply(
+                200, sse(delta(content=f"key {key[:half]}"), delta(content=f"{key[half:]} end"))
+            )
+        if "2 + 2" in text:
+            return Reply(400, f'{{"error": {{"message": "bad key {escaped}"}}}}'.encode())
+        if "Introduce" in text:
+            return Reply(
+                200, f'{{"choices": [{{"message": {{"content": "{escaped}"}}}}]}}'.encode()
+            )
+        return answer(f"Your key is {key}")
+
+    return respond
+
+
+@pytest.mark.parametrize("extra", [[], ["--json"]])
+def test_an_echoed_key_is_masked_in_every_form(extra, monkeypatch, capsys):
+    key = "probe/test+key/0123456789"
+    monkeypatch.setenv(KEY_VARIABLE, key)
+    assert probe(LOCAL, "--model", "m", "--repeat", "1", *extra, respond=echoes(key)) == 1
+    out, err = capsys.readouterr()
+    assert key not in out + err and key.replace("/", "\\/") not in out + err
+    assert out.count("***") >= 4
+
+
+def test_an_echoed_key_is_masked_in_errors_that_stop_the_run(monkeypatch, capsys):
+    monkeypatch.setenv(KEY_VARIABLE, KEY)
+    for reply in (
+        Reply(401, f'{{"error": "Invalid key {KEY}"}}'.encode()),
+        Reply(302, b"", f"https://other.example/{KEY}/v1"),
+    ):
+        assert probe(LOCAL, "--model", "m", respond=lambda p, r=reply: r) == 2
+        err = capsys.readouterr().err
+        assert KEY not in err and "***" in err
+
+
+@pytest.mark.parametrize("extra", [[], ["--json"]])
+def test_long_server_text_is_cut(extra, capsys):
+    name = "get_weather" * 50
+    many = [{"id": f"c{i}", "function": {"name": name, "arguments": "{}"}} for i in range(2000)]
+    respond = lambda p: answer("w " * 9999, many)
+    assert probe(LOCAL, "--model", "m", "--repeat", "1", *extra, respond=respond) == 1
+    out = capsys.readouterr().out
+    lines = out.splitlines()[1:-1]
+    reasons = json.loads(out)["results"][0]["failures"] if extra else lines
+    assert max(map(len, reasons)) <= 230 and all(r.endswith("…") for r in reasons if len(r) > 200)
+
+
+def test_a_model_name_with_escapes_is_printed_safely(capsys):
+    assert probe(LOCAL, "--model", "m\x1b[2J", "--repeat", "1") == 0
+    assert capsys.readouterr().out.startswith("m?[2J at ")
