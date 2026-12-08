@@ -4,6 +4,8 @@ Notable changes to this project. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+## [0.2.0]
+
 ### Added
 
 - `--scenario NAME` runs only the named scenarios; repeat it to run several. An unknown name exits 2 and lists the valid ones.
