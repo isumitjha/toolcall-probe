@@ -8,6 +8,7 @@ Notable changes to this project. The format follows [Keep a Changelog](https://k
 
 - `--scenario NAME` runs only the named scenarios; repeat it to run several. An unknown name exits 2 and lists the valid ones.
 - `--markdown` prints the results as a Markdown table, with the first failure of each scenario below it, for pasting into an issue. Server text is shown in code spans, so it cannot add markup, links or mentions.
+- `--model` can be repeated to compare several models in one run. They run one after another, and the text output ends with a table that has a column per model; the JSON and Markdown output cover every model. Errors that stop a run name the model, and `--json` and `--markdown` still print the results collected before the error.
 
 ## [0.1.0]
 
