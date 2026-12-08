@@ -7,6 +7,7 @@ Notable changes to this project. The format follows [Keep a Changelog](https://k
 ### Added
 
 - `--scenario NAME` runs only the named scenarios; repeat it to run several. An unknown name exits 2 and lists the valid ones.
+- `--markdown` prints the results as a Markdown table, with the first failure of each scenario below it, for pasting into an issue. Server text is shown in code spans, so it cannot add markup, links or mentions.
 
 ## [0.1.0]
 
