@@ -46,6 +46,31 @@ parallel-calls  10/10  pass
 1 of 1 scenarios passed every run
 ```
 
+Give `--model` more than once to compare models on the same server. They run one after another, so a runtime that keeps one model in memory loads each of them once, and a table with a column per model follows their results. If an error stops the run, such as a 404 for a model that is not installed, the exit code is 2, and `--json` and `--markdown` still print the results collected until then:
+
+```console
+$ toolcall-probe http://localhost:11434/v1 --model model-a --model model-b
+model-a at http://localhost:11434/v1/chat/completions, 3 runs per scenario
+...
+7 of 10 scenarios passed every run
+
+model-b at http://localhost:11434/v1/chat/completions, 3 runs per scenario
+...
+9 of 10 scenarios passed every run
+
+                 model-a   model-b
+single-call      3/3 pass  3/3 pass
+choice-required  0/3 fail  3/3 pass
+choice-named     0/3 fail  3/3 pass
+choice-none      0/3 fail  3/3 pass
+parallel-calls   3/3 pass  3/3 pass
+streamed-call    3/3 pass  3/3 pass
+tool-result      3/3 pass  3/3 pass
+nested-args      3/3 pass  3/3 pass
+no-call-needed   3/3 pass  3/3 pass
+json-schema      3/3 pass  0/3 fail
+```
+
 | Runtime | Default URL | Notes |
 | ------- | ----------- | ----- |
 | Ollama | `http://localhost:11434/v1` | |
@@ -58,7 +83,7 @@ A URL that already ends in `/chat/completions` is used as it is.
 
 | Option | Default | Meaning |
 | ------ | ------- | ------- |
-| `--model NAME` | required | The model to test |
+| `--model NAME` | required | The model to test; repeat the option to compare several |
 | `--repeat N` | 3 | Runs per scenario |
 | `--scenario NAME` | all | Run only this scenario; repeat the option to run several. They run in the order of the [table below](#scenarios) |
 | `--timeout SECONDS` | 120 | Time limit for each request, a streamed answer included. Raise it for slow hardware or a model that still has to load |
@@ -117,7 +142,7 @@ $ toolcall-probe http://localhost:11434/v1 --model example-model --json
         ...
 ```
 
-There is one entry per scenario, in the order of the table above, and `failures` holds the reason for each failed run. URLs and reasons are cleaned the same way as in the text output.
+There is one entry per model and scenario, with the models in the order given and the scenarios in the order of the table above, and `failures` holds the reason for each failed run. URLs and reasons are cleaned the same way as in the text output.
 
 ```sh
 toolcall-probe http://localhost:8080/v1 --model any --json | jq -r '.results[] | select(.passed < .runs) | .scenario'
@@ -151,7 +176,7 @@ First failure of each scenario that did not pass every run:
 - parallel-calls: `1 tool call, expected one for Paris and one for Tokyo`
 ````
 
-The model name and the failure reasons are shown in code spans, so tags, `|` and `@` mentions from the server appear as plain text on GitHub. The URL keeps its host name and hides only the query string, so check it before you post.
+With several models, the table has a column per model and each failure names its model. Model names and failure reasons are shown in code spans, so tags, `|` and `@` mentions from the server appear as plain text on GitHub. The URL keeps its host name and hides only the query string, so check it before you post.
 
 ## API keys
 
@@ -193,10 +218,6 @@ uv run pytest
 ```
 
 Tests pass a stand-in transport to the client instead of opening connections, so they need no network or server. See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
-
-## Roadmap
-
-- Compare several models in one run
 
 ## License
 

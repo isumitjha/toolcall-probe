@@ -186,6 +186,130 @@ def test_an_unknown_scenario_lists_the_valid_names(capsys):
     assert "invalid choice" in err and "'parallel'" in err and all(name in err for name in NAMES)
 
 
+TEXT_ONLY_REASON = 'no tool call; answered with text: "Sure! \\u001b]0;pwned\\u0007Here you go."'
+
+
+def by_model(payload):
+    """Model "a" gets everything right; any other model answers only with text."""
+    return correct(payload) if payload["model"] == "a" else text_only(payload)
+
+
+TWO = ("--repeat", "1", "--scenario", "single-call", "--scenario", "choice-none")
+
+
+def test_several_models_run_one_after_another_and_are_compared(capsys):
+    requests = []
+    assert (
+        probe(LOCAL, "--model", "a", "--model", "bb", *TWO, respond=by_model, requests=requests)
+        == 1
+    )
+    assert [json.loads(r.data)["model"] for r, _ in requests] == ["a", "a", "bb", "bb"]
+    assert capsys.readouterr().out.splitlines() == [
+        "a at http://localhost:11434/v1/chat/completions, 1 run per scenario",
+        "single-call  1/1  pass",
+        "choice-none  1/1  pass",
+        "2 of 2 scenarios passed every run",
+        "",
+        "bb at http://localhost:11434/v1/chat/completions, 1 run per scenario",
+        f"single-call  0/1  fail   {TEXT_ONLY_REASON}",
+        "choice-none  1/1  pass",
+        "1 of 2 scenarios passed every run",
+        "",
+        "             a         bb",
+        "single-call  1/1 pass  0/1 fail",
+        "choice-none  1/1 pass  1/1 pass",
+    ]
+
+
+def test_several_models_pass_together(capsys):
+    assert probe(LOCAL, "--model", "a", "--model", "b", *TWO) == 0
+    assert capsys.readouterr().out.endswith(
+        "single-call  1/1 pass  1/1 pass\nchoice-none  1/1 pass  1/1 pass\n"
+    )
+
+
+def test_a_failure_with_any_model_fails_the_run():
+    assert probe(LOCAL, "--model", "b", "--model", "a", *TWO, respond=by_model) == 1
+
+
+def test_a_model_given_twice_runs_once(capsys):
+    requests = []
+    assert probe(LOCAL, "--model", "a", "--model", "a", *TWO, requests=requests) == 0
+    assert len(requests) == 2 and capsys.readouterr().out.count(" at http") == 1
+
+
+def test_several_models_in_json(capsys):
+    assert probe(LOCAL, "--model", "a", "--model", "b", *TWO, "--json", respond=by_model) == 1
+    results = json.loads(capsys.readouterr().out)["results"]
+    assert [(r["model"], r["scenario"], r["passed"]) for r in results] == [
+        ("a", "single-call", 1),
+        ("a", "choice-none", 1),
+        ("b", "single-call", 0),
+        ("b", "choice-none", 1),
+    ]
+
+
+def test_several_models_in_markdown(capsys):
+    assert probe(LOCAL, "--model", "a", "--model", "b", *TWO, "--markdown", respond=by_model) == 1
+    out = capsys.readouterr().out
+    assert "| Scenario | `a` | `b` |\n| --- | --- | --- |\n" in out
+    assert "| single-call | 1/1 pass | 0/1 fail |\n| choice-none | 1/1 pass | 1/1 pass |\n" in out
+    assert "\n- single-call with `b`: `no tool call; answered with text: " in out
+
+
+def stops_at(model, scenario):
+    def respond(payload):
+        if payload["model"] == model and (scenario is None or scenario in str(payload)):
+            return Reply(404, b'{"error": "not found"}')
+        return correct(payload)
+
+    return respond
+
+
+def test_json_still_reports_the_models_that_ran_when_a_later_one_is_missing(capsys):
+    assert (
+        probe(
+            LOCAL, "--model", "a", "--model", "typo", *TWO, "--json", respond=stops_at("typo", None)
+        )
+        == 2
+    )
+    out, err = capsys.readouterr()
+    assert [(r["model"], r["scenario"]) for r in json.loads(out)["results"]] == [
+        ("a", "single-call"),
+        ("a", "choice-none"),
+    ]
+    assert err.startswith("toolcall-probe: single-call with typo: HTTP 404")
+
+
+def test_markdown_marks_scenarios_a_stopped_model_did_not_run(capsys):
+    respond = stops_at("b", "'tool_choice': 'none'")
+    assert probe(LOCAL, "--model", "a", "--model", "b", *TWO, "--markdown", respond=respond) == 2
+    out = capsys.readouterr().out
+    assert "| Scenario | `a` | `b` |\n" in out
+    assert "| single-call | 1/1 pass | 1/1 pass |\n| choice-none | 1/1 pass | not run |\n" in out
+
+
+def test_nothing_is_reported_when_the_first_request_stops_the_run(capsys):
+    for extra in ("--json", "--markdown"):
+        assert probe(LOCAL, "--model", "typo", *TWO, extra, respond=stops_at("typo", None)) == 2
+        assert capsys.readouterr().out == ""
+
+
+def test_a_missing_second_model_stops_the_run_and_is_named(capsys):
+    def respond(payload):
+        return (
+            correct(payload) if payload["model"] == "a" else Reply(404, b'{"error": "not found"}')
+        )
+
+    assert probe(LOCAL, "--model", "a", "--model", "missing", *TWO, respond=respond) == 2
+    out, err = capsys.readouterr()
+    assert "2 of 2 scenarios passed every run" in out
+    assert err == (
+        "toolcall-probe: single-call with missing: HTTP 404 (check the URL and model name): "
+        '"not found"\n'
+    )
+
+
 # API keys
 
 
@@ -307,7 +431,7 @@ def test_the_key_never_appears_in_the_output(monkeypatch, capsys):
 def test_wrong_url_key_or_model_exits_two(reply, message, capsys):
     assert probe(LOCAL, "--model", "m", respond=lambda payload: reply) == 2
     out, err = capsys.readouterr()
-    assert err.startswith("toolcall-probe: single-call: ") and message in err
+    assert err.startswith("toolcall-probe: single-call with m: ") and message in err
     assert "scenarios passed" not in out
 
 
@@ -325,7 +449,7 @@ def test_unreachable_server_exits_two_and_names_the_scenario(capsys):
     out, err = capsys.readouterr()
     assert "choice-required  2/2  pass" in out
     assert err == (
-        "toolcall-probe: choice-named: cannot connect to "
+        "toolcall-probe: choice-named with m: cannot connect to "
         "http://localhost:11434/v1/chat/completions: [Errno 61] Connection refused\n"
     )
 

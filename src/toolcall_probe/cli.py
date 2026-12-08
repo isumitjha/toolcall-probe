@@ -92,6 +92,13 @@ def verdict(passed: int, runs: int) -> str:
     return "pass" if passed == runs else "flaky" if passed else "fail"
 
 
+def cell(record: dict | None) -> str:
+    if record is None:  # the run stopped before this scenario
+        return "not run"
+    passed, runs = record["passed"], record["runs"]
+    return f"{passed}/{runs} {verdict(passed, runs)}"
+
+
 def row(name: str, results: list[str | None], width: int) -> str:
     passed, runs = results.count(None), len(results)
     reason = next((result for result in results if result), "")
@@ -106,19 +113,37 @@ def code(text: str) -> str:
     return f"{fence}{pad}{text}{pad}{fence}"
 
 
-def markdown(url: str, runs: str, records: list[dict]) -> str:
+def grid(models: list[str], records: list[dict]) -> list[tuple[str, list[dict | None]]]:
+    """Each scenario with its record for every model, in the order they ran."""
+    found = {(record["model"], record["scenario"]): record for record in records}
+    names = [record["scenario"] for record in records if record["model"] == models[0]]
+    return [(name, [found.get((model, name)) for model in models]) for name in names]
+
+
+def comparison(models: list[str], records: list[dict]) -> str:
+    """The results side by side, with a column per model."""
+    table = [["", *map(printable, models)]]
+    table += [[name, *map(cell, found)] for name, found in grid(models, records)]
+    widths = [max(map(len, column)) for column in zip(*table, strict=True)]
+    return "\n".join("  ".join(map(str.ljust, line, widths)).rstrip() for line in table)
+
+
+def markdown(url: str, runs: str, models: list[str], records: list[dict]) -> str:
     """The results as a table for an issue, with the first failure of each scenario below."""
-    model = code(printable(records[0]["model"])).replace("|", "\\|")  # a pipe would end the cell
+    heads = [code(printable(model)).replace("|", "\\|") for model in models]  # | ends a cell
     lines = [
         f"toolcall-probe {VERSION} against {code(redact(url))}, {runs} per scenario:",
         "",
-        f"| Scenario | {model} |",
-        "| --- | --- |",
+        f"| Scenario | {' | '.join(heads)} |",
+        "| --- |" + " --- |" * len(models),
     ]
+    for name, found in grid(models, records):
+        lines.append(f"| {name} | {' | '.join(map(cell, found))} |")
+    failures = []
     for record in records:
-        passed, total = record["passed"], record["runs"]
-        lines.append(f"| {record['scenario']} | {passed}/{total} {verdict(passed, total)} |")
-    failures = [f"- {r['scenario']}: {code(r['failures'][0])}" for r in records if r["failures"]]
+        if record["failures"]:
+            model = f" with {code(printable(record['model']))}" if len(models) > 1 else ""
+            failures.append(f"- {record['scenario']}{model}: {code(record['failures'][0])}")
     if failures:
         lines += ["", "First failure of each scenario that did not pass every run:", "", *failures]
     return "\n".join(lines)
@@ -133,7 +158,13 @@ def main(argv: list[str] | None = None, transport: Transport = urllib_transport)
         "usage errors, a connection error, or an HTTP 401, 403, 404 or redirect.",
     )
     parser.add_argument("url", metavar="URL", type=url_argument)
-    parser.add_argument("--model", required=True, metavar="NAME", help="the model to test")
+    parser.add_argument(
+        "--model",
+        required=True,
+        action="append",
+        metavar="NAME",
+        help="the model to test; repeat to compare several",
+    )
     parser.add_argument(
         "--repeat",
         type=positive_count,
@@ -179,36 +210,58 @@ def main(argv: list[str] | None = None, transport: Transport = urllib_transport)
     chosen = [s for s in SCENARIOS if not args.scenario or s.name in args.scenario]
     width = max(len(scenario.name) for scenario in chosen)
     quiet = args.json or args.markdown  # these print everything at the end
-    if not quiet:
-        print(printable(f"{args.model} at {redact(args.url)}, {runs} per scenario"), flush=True)
+    # One model after another, so a runtime that holds one model at a time loads each once.
+    models = list(dict.fromkeys(args.model))
     records = []
-    for scenario in chosen:
-        try:
-            results = run(client, args.model, scenario, args.repeat)
-        except Fatal as exc:
-            print(shown(client, f"toolcall-probe: {scenario.name}: {exc}"), file=sys.stderr)
-            return 2
-        except KeyboardInterrupt:
-            return 130
-        records.append(
-            {
-                "model": args.model,
-                "scenario": scenario.name,
-                "runs": len(results),
-                "passed": results.count(None),
-                "failures": [result for result in results if result],
-            }
-        )
+    stopped = False
+    for model in models:
         if not quiet:
-            print(row(scenario.name, results, width), flush=True)
-    passed = sum(record["passed"] == record["runs"] for record in records)
-    if args.json:
-        print(json.dumps({"url": redact(args.url), "results": records}, indent=2))
-    elif args.markdown:
-        print(markdown(args.url, runs, records))
-    else:
-        print(f"{passed} of {len(records)} scenarios passed every run")
-    return 0 if passed == len(records) else 1
+            if records:
+                print()
+            print(printable(f"{model} at {redact(args.url)}, {runs} per scenario"), flush=True)
+        for scenario in chosen:
+            try:
+                results = run(client, model, scenario, args.repeat)
+            except Fatal as exc:
+                print(
+                    shown(client, f"toolcall-probe: {scenario.name} with {model}: {exc}"),
+                    file=sys.stderr,
+                )
+                stopped = True
+                break
+            except KeyboardInterrupt:
+                return 130
+            records.append(
+                {
+                    "model": model,
+                    "scenario": scenario.name,
+                    "runs": len(results),
+                    "passed": results.count(None),
+                    "failures": [result for result in results if result],
+                }
+            )
+            if not quiet:
+                print(row(scenario.name, results, width), flush=True)
+        if stopped:
+            break
+        if not quiet:
+            mine = [record for record in records if record["model"] == model]
+            passed = sum(record["passed"] == record["runs"] for record in mine)
+            print(f"{passed} of {len(mine)} scenarios passed every run")
+    if quiet:
+        if records:  # a run stopped by an error still reports what finished
+            ran = [m for m in models if any(record["model"] == m for record in records)]
+            report = {"url": redact(args.url), "results": records}
+            print(
+                json.dumps(report, indent=2)
+                if args.json
+                else markdown(args.url, runs, ran, records)
+            )
+    elif len(models) > 1 and not stopped:
+        print(f"\n{comparison(models, records)}")
+    if stopped:
+        return 2
+    return 0 if all(record["passed"] == record["runs"] for record in records) else 1
 
 
 if __name__ == "__main__":
