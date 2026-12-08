@@ -84,6 +84,41 @@ def test_options_reach_the_requests(seconds, expected):
     assert len(requests) == 20 and {timeout for _, timeout in requests} == {expected}
 
 
+@pytest.mark.parametrize(
+    ("chosen", "expected"),
+    [
+        (["parallel-calls"], ["parallel-calls"]),
+        (["json-schema", "single-call"], ["single-call", "json-schema"]),
+        (["tool-result", "tool-result"], ["tool-result"]),
+    ],
+)
+def test_scenario_runs_only_the_named_ones_in_table_order(chosen, expected, capsys):
+    requests = []
+    args = [arg for name in chosen for arg in ("--scenario", name)]
+    assert probe(LOCAL, "--model", "m", "--repeat", "2", *args, requests=requests) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert [line.split()[0] for line in out[1:-1]] == expected
+    assert out[-1] == f"{len(expected)} of {len(expected)} scenarios passed every run"
+    assert len(requests) == 2 * len(expected)
+
+
+def test_scenario_decides_the_exit_code_and_json(capsys):
+    args = ("--model", "m", "--repeat", "1", "--json", "--scenario", "choice-none")
+    assert probe(LOCAL, *args, respond=text_only) == 0
+    results = json.loads(capsys.readouterr().out)["results"]
+    assert [r["scenario"] for r in results] == ["choice-none"]
+    assert probe(LOCAL, *args[:-1], "single-call", respond=text_only) == 1
+
+
+def test_an_unknown_scenario_lists_the_valid_names(capsys):
+    requests = []
+    with pytest.raises(SystemExit) as exc:
+        probe(LOCAL, "--model", "m", "--scenario", "parallel", requests=requests)
+    assert exc.value.code == 2 and requests == []
+    err = capsys.readouterr().err
+    assert "invalid choice" in err and "'parallel'" in err and all(name in err for name in NAMES)
+
+
 # API keys
 
 

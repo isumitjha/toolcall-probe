@@ -128,16 +128,24 @@ def main(argv: list[str] | None = None, transport: Transport = urllib_transport)
         action="store_true",
         help="send the API key over plain http to a host other than this machine",
     )
+    parser.add_argument(
+        "--scenario",
+        action="append",
+        choices=[scenario.name for scenario in SCENARIOS],
+        metavar="NAME",
+        help="run only this scenario; repeat to run several (default: all)",
+    )
     parser.add_argument("--json", action="store_true", help="print the results as JSON")
     parser.add_argument("--version", action="version", version=VERSION)
     args = parser.parse_args(argv)
     client = Client(args.url, api_key(parser, args), args.timeout, transport)
     runs = "1 run" if args.repeat == 1 else f"{args.repeat} runs"
-    width = max(len(scenario.name) for scenario in SCENARIOS)
+    chosen = [s for s in SCENARIOS if not args.scenario or s.name in args.scenario]
+    width = max(len(scenario.name) for scenario in chosen)
     if not args.json:
         print(printable(f"{args.model} at {redact(args.url)}, {runs} per scenario"), flush=True)
     records = []
-    for scenario in SCENARIOS:
+    for scenario in chosen:
         try:
             results = run(client, args.model, scenario, args.repeat)
         except Fatal as exc:
