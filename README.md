@@ -37,6 +37,15 @@ json-schema      3/3  pass
 
 This server ignores `tool_choice`, and in one of three runs the model made only one of the two parallel calls. A row shows how many runs passed: `pass` when all did, `flaky` when some did, `fail` when none did, with the reason for the first failed run. Rows print as each scenario finishes.
 
+`--scenario` runs only the scenarios you name, which saves time while you try a fix for one of them, such as a new chat template or server flag:
+
+```console
+$ toolcall-probe http://localhost:11434/v1 --model example-model --scenario parallel-calls --repeat 10
+example-model at http://localhost:11434/v1/chat/completions, 10 runs per scenario
+parallel-calls  10/10  pass
+1 of 1 scenarios passed every run
+```
+
 | Runtime | Default URL | Notes |
 | ------- | ----------- | ----- |
 | Ollama | `http://localhost:11434/v1` | |
@@ -51,6 +60,7 @@ A URL that already ends in `/chat/completions` is used as it is.
 | ------ | ------- | ------- |
 | `--model NAME` | required | The model to test |
 | `--repeat N` | 3 | Runs per scenario |
+| `--scenario NAME` | all | Run only this scenario; repeat the option to run several. They run in the order of the [table below](#scenarios) |
 | `--timeout SECONDS` | 120 | Time limit for each request, a streamed answer included. Raise it for slow hardware or a model that still has to load |
 | `--api-key-env NAME` | `TOOLCALL_PROBE_API_KEY` | Environment variable that holds the API key |
 | `--allow-http-key` | off | Send the API key over plain `http` to a host other than this machine |
@@ -155,7 +165,6 @@ Tests pass a stand-in transport to the client instead of opening connections, so
 
 ## Roadmap
 
-- Run only some of the scenarios
 - Markdown output for pasting results into an issue
 - Compare several models in one run
 
