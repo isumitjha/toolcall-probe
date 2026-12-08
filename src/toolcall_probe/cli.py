@@ -4,6 +4,7 @@ import argparse
 import json
 import math
 import os
+import re
 import sys
 from urllib.parse import urlsplit
 
@@ -87,11 +88,40 @@ def run(client: Client, model: str, scenario: Scenario, repeat: int) -> list[str
     return results
 
 
+def verdict(passed: int, runs: int) -> str:
+    return "pass" if passed == runs else "flaky" if passed else "fail"
+
+
 def row(name: str, results: list[str | None], width: int) -> str:
-    passed = results.count(None)
-    status = "pass" if passed == len(results) else "flaky" if passed else "fail"
+    passed, runs = results.count(None), len(results)
     reason = next((result for result in results if result), "")
-    return f"{name:<{width}}  {passed}/{len(results)}  {status:<5}  {reason}".rstrip()
+    return f"{name:<{width}}  {passed}/{runs}  {verdict(passed, runs):<5}  {reason}".rstrip()
+
+
+def code(text: str) -> str:
+    """`text` as a Markdown code span, which GitHub shows as it is: no tags, links or
+    @mentions. The fence is longer than any run of backticks in the text."""
+    fence = "`" * (max(map(len, re.findall("`+", text)), default=0) + 1)
+    pad = " " if text.startswith("`") or text.endswith("`") else ""
+    return f"{fence}{pad}{text}{pad}{fence}"
+
+
+def markdown(url: str, runs: str, records: list[dict]) -> str:
+    """The results as a table for an issue, with the first failure of each scenario below."""
+    model = code(printable(records[0]["model"])).replace("|", "\\|")  # a pipe would end the cell
+    lines = [
+        f"toolcall-probe {VERSION} against {code(redact(url))}, {runs} per scenario:",
+        "",
+        f"| Scenario | {model} |",
+        "| --- | --- |",
+    ]
+    for record in records:
+        passed, total = record["passed"], record["runs"]
+        lines.append(f"| {record['scenario']} | {passed}/{total} {verdict(passed, total)} |")
+    failures = [f"- {r['scenario']}: {code(r['failures'][0])}" for r in records if r["failures"]]
+    if failures:
+        lines += ["", "First failure of each scenario that did not pass every run:", "", *failures]
+    return "\n".join(lines)
 
 
 def main(argv: list[str] | None = None, transport: Transport = urllib_transport) -> int:
@@ -135,14 +165,21 @@ def main(argv: list[str] | None = None, transport: Transport = urllib_transport)
         metavar="NAME",
         help="run only this scenario; repeat to run several (default: all)",
     )
-    parser.add_argument("--json", action="store_true", help="print the results as JSON")
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument("--json", action="store_true", help="print the results as JSON")
+    output.add_argument(
+        "--markdown",
+        action="store_true",
+        help="print the results as a Markdown table, for pasting into an issue",
+    )
     parser.add_argument("--version", action="version", version=VERSION)
     args = parser.parse_args(argv)
     client = Client(args.url, api_key(parser, args), args.timeout, transport)
     runs = "1 run" if args.repeat == 1 else f"{args.repeat} runs"
     chosen = [s for s in SCENARIOS if not args.scenario or s.name in args.scenario]
     width = max(len(scenario.name) for scenario in chosen)
-    if not args.json:
+    quiet = args.json or args.markdown  # these print everything at the end
+    if not quiet:
         print(printable(f"{args.model} at {redact(args.url)}, {runs} per scenario"), flush=True)
     records = []
     for scenario in chosen:
@@ -162,11 +199,13 @@ def main(argv: list[str] | None = None, transport: Transport = urllib_transport)
                 "failures": [result for result in results if result],
             }
         )
-        if not args.json:
+        if not quiet:
             print(row(scenario.name, results, width), flush=True)
     passed = sum(record["passed"] == record["runs"] for record in records)
     if args.json:
         print(json.dumps({"url": redact(args.url), "results": records}, indent=2))
+    elif args.markdown:
+        print(markdown(args.url, runs, records))
     else:
         print(f"{passed} of {len(records)} scenarios passed every run")
     return 0 if passed == len(records) else 1

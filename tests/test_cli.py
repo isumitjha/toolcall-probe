@@ -3,7 +3,7 @@ import json
 import pytest
 
 from tests.helpers import answer, correct, delta, server, sse
-from toolcall_probe.cli import KEY_VARIABLE, main
+from toolcall_probe.cli import KEY_VARIABLE, code, main
 from toolcall_probe.client import VERSION, Reply
 from toolcall_probe.scenarios import SCENARIOS
 
@@ -73,6 +73,73 @@ def test_json_output(capsys):
 def test_json_output_when_everything_passes(capsys):
     assert probe(LOCAL, "--model", "m", "--repeat", "1", "--json") == 0
     assert all(r["passed"] == 1 for r in json.loads(capsys.readouterr().out)["results"])
+
+
+def test_markdown_output(capsys):
+    args = (
+        "--model",
+        "m",
+        "--repeat",
+        "2",
+        "--scenario",
+        "single-call",
+        "--scenario",
+        "choice-none",
+    )
+    assert probe(f"{LOCAL}?tenant=t1", *args, "--markdown", respond=text_only) == 1
+    assert capsys.readouterr().out == (
+        f"toolcall-probe {VERSION} against `http://localhost:11434/v1/chat/completions?…`, "
+        "2 runs per scenario:\n"
+        "\n"
+        "| Scenario | `m` |\n"
+        "| --- | --- |\n"
+        "| single-call | 0/2 fail |\n"
+        "| choice-none | 2/2 pass |\n"
+        "\n"
+        "First failure of each scenario that did not pass every run:\n"
+        "\n"
+        '- single-call: `no tool call; answered with text: "Sure! \\u001b]0;pwned\\u0007Here you go."`\n'
+    )
+
+
+def test_markdown_when_everything_passes_has_no_failure_list(capsys):
+    assert probe(LOCAL, "--model", "m", "--repeat", "1", "--markdown") == 0
+    out = capsys.readouterr().out
+    assert out.count(" 1/1 pass |") == 10 and "First failure" not in out
+
+
+def test_markdown_shows_server_text_literally(capsys):
+    hostile = "<tool_call>`x` | ``y`` @octocat [link](https://example.com)"
+    assert (
+        probe(
+            LOCAL,
+            "--model",
+            "a|`b`",
+            "--repeat",
+            "1",
+            "--markdown",
+            respond=lambda p: answer(hostile),
+        )
+        == 1
+    )
+    out = capsys.readouterr().out
+    assert "| Scenario | `` a\\|`b` `` |" in out
+    reason = 'no tool call; answered with text: "<tool_call>`x` | ``y`` @octocat [link](https://example.com)"'
+    assert f"- single-call: ```{reason}```" in out
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [("plain", "`plain`"), ("a`b", "``a`b``"), ("``x", "``` ``x ```"), ("x`", "`` x` ``")],
+)
+def test_code_spans_outlast_backticks_in_the_text(text, expected):
+    assert code(text) == expected
+
+
+def test_markdown_and_json_cannot_be_combined(capsys):
+    with pytest.raises(SystemExit) as exc:
+        probe(LOCAL, "--model", "m", "--json", "--markdown")
+    assert exc.value.code == 2 and "not allowed with argument" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(("seconds", "expected"), [("4.5", 4.5), ("86400", 86400)])
@@ -346,7 +413,7 @@ def echoes(key):
     return respond
 
 
-@pytest.mark.parametrize("extra", [[], ["--json"]])
+@pytest.mark.parametrize("extra", [[], ["--json"], ["--markdown"]])
 def test_an_echoed_key_is_masked_in_every_form(extra, monkeypatch, capsys):
     key = "probe/test+key/0123456789"
     monkeypatch.setenv(KEY_VARIABLE, key)

@@ -65,6 +65,7 @@ A URL that already ends in `/chat/completions` is used as it is.
 | `--api-key-env NAME` | `TOOLCALL_PROBE_API_KEY` | Environment variable that holds the API key |
 | `--allow-http-key` | off | Send the API key over plain `http` to a host other than this machine |
 | `--json` | off | Print the results as JSON once every scenario has run |
+| `--markdown` | off | Print the results as a Markdown table once every scenario has run, for pasting into an issue |
 
 | Exit code | Meaning |
 | --------- | ------- |
@@ -122,6 +123,36 @@ There is one entry per scenario, in the order of the table above, and `failures`
 toolcall-probe http://localhost:8080/v1 --model any --json | jq -r '.results[] | select(.passed < .runs) | .scenario'
 ```
 
+## Markdown output
+
+`--markdown` prints the results ready to paste into an issue on the runtime's or the model's tracker. Like `--json`, it prints once every scenario has run, and the exit codes are the same:
+
+````markdown
+toolcall-probe 0.1.0 against `http://localhost:11434/v1/chat/completions`, 3 runs per scenario:
+
+| Scenario | `example-model` |
+| --- | --- |
+| single-call | 3/3 pass |
+| choice-required | 0/3 fail |
+| choice-named | 0/3 fail |
+| choice-none | 0/3 fail |
+| parallel-calls | 2/3 flaky |
+| streamed-call | 3/3 pass |
+| tool-result | 3/3 pass |
+| nested-args | 3/3 pass |
+| no-call-needed | 3/3 pass |
+| json-schema | 3/3 pass |
+
+First failure of each scenario that did not pass every run:
+
+- choice-required: `no tool call; answered with text: "Hi! I'm a helpful assistant that can look up the weather for you."`
+- choice-named: `expected a call to get_time, got "get_weather"`
+- choice-none: `called a tool although tool_choice was "none": "get_weather"`
+- parallel-calls: `1 tool call, expected one for Paris and one for Tokyo`
+````
+
+The model name and the failure reasons are shown in code spans, so tags, `|` and `@` mentions from the server appear as plain text on GitHub. The URL keeps its host name and hides only the query string, so check it before you post.
+
 ## API keys
 
 Local runtimes need no key. For a server that does, put the key in an environment variable:
@@ -165,7 +196,6 @@ Tests pass a stand-in transport to the client instead of opening connections, so
 
 ## Roadmap
 
-- Markdown output for pasting results into an issue
 - Compare several models in one run
 
 ## License
